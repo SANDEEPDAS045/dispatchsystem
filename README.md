@@ -1,199 +1,382 @@
-# Fleet Dispatch System
+<div align="center">
 
-A graph-based fleet dispatch system: agents move around a graph of nodes/edges,
-tasks get created between an origin and destination, and a Celery worker runs
-Dijkstra's algorithm to assign each task to the nearest available agent. Agent
-GPS pings land in Redis (not the relational DB) and get pushed to connected
-clients live over WebSocket.
+# ⚡ RoutePulse
 
-## Architecture
+**Real-time graph routing, atomic fleet dispatch, and live WebSocket GPS telemetry.**
 
-```
-React (Vite)  <--REST-->  Django + DRF  <--select_for_update-->  PostgreSQL
-     |                         |
-     |<--WebSocket (Channels)--+--> Redis (GPS cache, Celery broker, channel layer)
-                                |
-                          Celery worker --runs--> Dijkstra --assigns--> Agent
-```
+[![Django](https://img.shields.io/badge/Django-6.0-092E20?style=for-the-badge&logo=django&logoColor=white)](https://www.djangoproject.com/)
+[![DRF](https://img.shields.io/badge/DRF-3.17-A30000?style=for-the-badge&logo=django&logoColor=white)](https://www.django-rest-framework.org/)
+[![Celery](https://img.shields.io/badge/Celery-5.6-37814A?style=for-the-badge&logo=celery&logoColor=white)](https://docs.celeryq.dev/)
+[![Redis](https://img.shields.io/badge/Redis-8.0-DC382D?style=for-the-badge&logo=redis&logoColor=white)](https://redis.io/)
+[![React](https://img.shields.io/badge/React-19-20232A?style=for-the-badge&logo=react&logoColor=61DAFB)](https://react.dev/)
+[![Vite](https://img.shields.io/badge/Vite-8-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vite.dev/)
 
-- **Django + DRF** — REST API for nodes/edges/agents/tasks, plus a dedicated
-  high-frequency GPS ingestion endpoint. JWT-protected (see Authentication).
-- **Redis** — three separate concerns on three DB indices: GPS cache (`db 1`),
-  Celery broker/result backend (`db 0`), Channels layer (`db 2`).
-- **Celery** — runs the Dijkstra dispatch job asynchronously off the request path.
-- **Channels (ASGI, served by Uvicorn)** — pushes live GPS, rider and task
-  updates to WebSocket clients. Each message carries a `kind` (`gps` / `agent` / `task`).
-- **React** — renders the graph (via `reagraph`), agent list, and task list, live,
-  behind a login screen.
+[Quick Start](#-interactive-quick-start) · [Architecture](#-system-architecture) · [Dispatch Flow](#-how-dispatch-works) · [API Playground](#-interactive-api-playground) · [Project Map](#-project-map) · [Self-Check Quiz](#-test-your-understanding)
 
-## Tech stack
+</div>
 
-| Layer | Tech |
-|---|---|
-| Backend | Django 6, Django REST Framework, Celery, Django Channels, django-redis |
-| Config | django-environ (`.env` files, one per side) |
-| Auth | djangorestframework-simplejwt (JWT access/refresh tokens) |
-| Async server | Uvicorn (ASGI) |
-| Database | PostgreSQL (SQLite fallback if `DB_NAME` is unset) |
-| Cache / broker / channel layer | Redis |
-| Frontend | React (Vite), reagraph, Zustand, Axios |
+---
 
-## Project structure
+**RoutePulse** is a graph-based fleet routing and dispatch platform. Agents travel across a weighted graph of nodes and directed/bidirectional edges, dispatch tasks are created between an origin and destination node, and a Celery worker runs Dijkstra's shortest-path algorithm to atomically claim and route the nearest available agent. High-frequency GPS pings land in Redis (instead of hammering the relational database) and stream live to connected dashboards over WebSockets.
 
-```
-backend/
-  config/
-    settings/{base,development}.py
-    celery.py          # Celery app instance
-    asgi.py            # ProtocolTypeRouter: HTTP + WebSocket
-    urls.py
-  apps/                # one app per concern; each owns its own
-                       # models / services / serializers / views / urls
-    graph/              # Node, Edge          + build_adjacency()
-    agents/             # Agent               + GPS ingestion, Redis live state
-    tasks/              # Task                + assign_task_to_agent() (the locking write)
-    routing/            # no models           + Dijkstra, dispatch job, dispatch endpoint
-  consumers/
-    location_consumer.py  # WebSocket consumer, broadcasts to "fleet_updates"
-frontend/
-  src/
-    App.jsx                  # logged in? Dashboard : LoginPage
-    Dashboard.jsx            # layout; the one place that decides when data loads
-    lib/
-      config.js              # every value that comes from VITE_* env vars
-      tokenStorage.js        # JWT tokens in localStorage + change notifications
-      apiClient.js           # THE axios instance: attaches JWT, refreshes on 401
-      apiError.js            # DRF error -> one readable line
-    features/                # one folder per feature, three files each:
-      auth/     auth.api.js     auth.hooks.js     LoginPage.jsx
-      graph/    graph.api.js    graph.hooks.js    GraphView.jsx
-      agents/   agents.api.js   agents.hooks.js   AgentPanel.jsx
-      tasks/    tasks.api.js    tasks.hooks.js    TaskPanel.jsx
-      fleet/    fleet.socket.js fleet.hooks.js    (no JSX: it's a connection)
+> [!TIP]
+> **Interactive README:** Expand any `<details>` panel below to reveal step-by-step commands, copy-paste API payloads, architecture deep dives, and a quick self-check quiz.
+
+---
+
+## 🧭 System Architecture
+
+```mermaid
+flowchart LR
+    UI["React 19 + Vite + Reagraph<br/>(Dashboard & Live Graph)"]
+    API["Django 6 + DRF + Channels<br/>(Uvicorn ASGI)"]
+    DB[("PostgreSQL / SQLite<br/>Nodes, Edges, Agents, Tasks")]
+    R0[("Redis DB 0<br/>Celery Broker & Results")]
+    R1[("Redis DB 1<br/>Live GPS Cache (30s TTL) & Rate Limit")]
+    R2[("Redis DB 2<br/>Channels Layer")]
+    Worker["Celery Worker<br/>(Dijkstra + Delivery Sim)"]
+
+    UI <-- "REST + JWT" --> API
+    UI <-- "WebSocket ws/fleet/" --> API
+    API <-- "select_for_update()" --> DB
+    API --> R1
+    API <--> R2
+    API -- "enqueue dispatch_task" --> R0
+    R0 --> Worker
+    Worker -- "assign & complete" --> DB
+    Worker -- "record_location()" --> R1
+    Worker -- "broadcast gps / agent / task" --> R2
 ```
 
-`*.api.js` holds every HTTP call a feature makes, `*.hooks.js` holds its store
-and hooks, and the `.jsx` file is presentation only. Auth is handled once, in
-`lib/apiClient.js` — no feature file mentions a token.
+<details>
+<summary><strong>🔍 Click to inspect the Tech Stack & Redis DB Split</strong></summary>
 
-## Prerequisites
+| Layer | Technology | Role in RoutePulse |
+| :--- | :--- | :--- |
+| **Backend API** | Django `6.0.6`, Django REST Framework `3.17.1` | REST endpoints for graph, agents, tasks, and GPS ingestion |
+| **Async / WebSockets** | Uvicorn `0.52.4` (ASGI), Django Channels `4.3.2` | Serves HTTP + WebSocket (`/ws/fleet/`) on a single port |
+| **Task Queue** | Celery `5.6.3` | Runs Dijkstra dispatch and delivery tick simulation off the request path |
+| **Auth** | `djangorestframework-simplejwt` `5.5.1` | JWT access (`30m`) and refresh (`1d`) tokens |
+| **Database** | PostgreSQL (`psycopg` `3.3.4`) or SQLite fallback | Relational state (`Node`, `Edge`, `Agent`, `Task`) |
+| **Cache / Broker** | Redis (`redis` `8.0.1`, `django-redis`, `channels_redis`) | Split across 3 DB indices so concerns never collide |
+| **Frontend** | React `19.2.7`, Vite `8.1.1`, `reagraph`, `zustand`, `axios` | Interactive graph map, live panels, automatic JWT refresh |
 
-- Python 3.13, Node 18+, Redis (`brew install redis` on macOS)
-- No Docker required — everything runs as local processes.
+**Redis Database Allocation:**
+- **`db 0`** — Celery broker and result backend (`CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND`)
+- **`db 1`** — Ephemeral live agent GPS state (`30s` TTL) & ping rate limiter (`10` pings / `10s`)
+- **`db 2`** — Django Channels pub/sub layer broadcasting to `"fleet_updates"`
 
-## Setup
+</details>
 
+---
+
+## 🚀 Interactive Quick Start
+
+Check off each milestone as you spin up **RoutePulse** locally. No Docker required — everything runs as local processes.
+
+### Prerequisites
+- [ ] **Python 3.13+** installed
+- [ ] **Node.js 18+** & `npm` installed
+- [ ] **Redis** running locally on `127.0.0.1:6379`
+- [ ] *(Optional)* **PostgreSQL** — if `DB_NAME` is left unset in `backend/.env`, RoutePulse automatically falls back to `backend/db.sqlite3`
+
+<details open>
+<summary><strong>Step 1 — Configure & Install Backend</strong></summary>
+
+Choose your shell below:
+
+**macOS / Linux (`bash` / `zsh`)**
 ```bash
-# Backend
 cd backend
-cp .env.example .env          # then set DJANGO_SECRET_KEY
+cp .env.example .env
+# Generate a secret key and paste it into DJANGO_SECRET_KEY in backend/.env:
+python3 -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
+
 python3 -m venv venv
 ./venv/bin/pip install -r requirements.txt
 ./venv/bin/python manage.py migrate
-
-# Create a user to log in with (the frontend requires a login)
 ./venv/bin/python manage.py createsuperuser
+```
 
-# Frontend
-cd ../frontend
-cp .env.example .env          # points at localhost:8000 by default
+**Windows (`PowerShell`)**
+```powershell
+cd backend
+Copy-Item .env.example .env
+# Generate a secret key and paste it into DJANGO_SECRET_KEY in backend\.env:
+python -c "from django.core.management.utils import get_random_secret_key as k; print(k())"
+
+python -m venv venv
+.\venv\Scripts\pip install -r requirements.txt
+.\venv\Scripts\python manage.py migrate
+.\venv\Scripts\python manage.py createsuperuser
+```
+
+> [!IMPORTANT]
+> `DJANGO_SECRET_KEY` is **required** in `backend/.env` — Django intentionally refuses to start without it. Also, if you aren't running Postgres locally, comment out or clear `DB_NAME` in `backend/.env` to use the zero-config SQLite fallback.
+
+</details>
+
+<details>
+<summary><strong>Step 2 — Configure & Install Frontend</strong></summary>
+
+**macOS / Linux**
+```bash
+cd frontend
+cp .env.example .env
 npm install
 ```
 
-Both `.env` files are gitignored; the `.env.example` templates next to them
-list every variable with a comment. `DJANGO_SECRET_KEY` is required — Django
-will refuse to start without it, on purpose.
-
-## Running locally
-
-Four processes, four terminals, all from the project root unless noted:
-
-```bash
-# 1. Redis
-redis-server
-
-# 2. Celery worker (from backend/)
-cd backend && ./venv/bin/celery -A config worker -l info
-
-# 3. Django (from backend/) -- served by Uvicorn (ASGI), HTTP + WebSocket on one port
-cd backend && ./venv/bin/uvicorn config.asgi:application --reload
-
-# 4. Frontend (from frontend/)
-cd frontend && npm run dev
+**Windows (`PowerShell`)**
+```powershell
+cd frontend
+Copy-Item .env.example .env
+npm install
 ```
 
-Then open **http://localhost:5173**.
+`frontend/.env.example` already targets `http://127.0.0.1:8000/api/` and `ws://127.0.0.1:8000/ws/fleet/`.
 
-## API
+</details>
 
-| Endpoint | Auth | Notes |
-|---|---|---|
-| `POST /api/token/` | — | Login: `{username, password}` &rarr; `{access, refresh}` |
-| `POST /api/token/refresh/` | — | `{refresh}` &rarr; new `{access}` |
-| `GET /api/nodes/`, `/api/edges/` | JWT, read-only | Graph structure — created via `seed_city` or the admin |
-| `GET /api/agents/` | JWT, read-only | Includes `live_location` (merged from Redis) |
-| `GET/POST /api/tasks/` | JWT | Create with `origin_node_fk` / `destination_node_fk` |
-| `POST /api/tasks/{id}/dispatch/` | JWT | Queues the Celery dispatch job, returns `202` |
-| `POST /api/agents/{id}/location/` | open | GPS ping, writes to Redis, 30s TTL, rate-limited (10/10s) |
-| `ws://127.0.0.1:8000/ws/fleet/` | open | Live GPS broadcast |
+<details>
+<summary><strong>Step 3 — Launch the 4 Processes (4 Terminals)</strong></summary>
 
-Nodes, edges and agents are read-only over the API: they're built once
-(`seed_city`, or by hand in `/admin/`), not written by a logged-in client.
-Tasks are the one resource created and dispatched live, so that endpoint
-stays full CRUD.
+Run each process in its own terminal tab:
 
-## Authentication
+| Terminal | Service | Command (macOS/Linux) | Command (Windows PowerShell) |
+| :---: | :--- | :--- | :--- |
+| **1** | **Redis** | `redis-server` | `redis-server` |
+| **2** | **Celery Worker** | `cd backend && ./venv/bin/celery -A config worker -l info` | `cd backend; .\venv\Scripts\celery -A config worker -l info` |
+| **3** | **Uvicorn (ASGI)** | `cd backend && ./venv/bin/uvicorn config.asgi:application --reload` | `cd backend; .\venv\Scripts\uvicorn config.asgi:application --reload` |
+| **4** | **Vite Frontend** | `cd frontend && npm run dev` | `cd frontend; npm run dev` |
 
-JWT via `djangorestframework-simplejwt`. Every endpoint requires a valid
-access token **except** the GPS ping and the WebSocket — those are
-device/agent-facing, not a logged-in dispatcher, so "log in" doesn't apply
-the same way (see `AgentLocationView`'s docstring for the reasoning).
+Once all four are running, open **http://localhost:5173** and sign in with the superuser you created in Step 1!
+
+> [!NOTE]
+> Nodes, edges, and agents are read-only over the REST API. Create your initial graph nodes, edges, and available agents in **Django Admin** (`http://127.0.0.1:8000/admin/`) before dispatching tasks.
+
+</details>
+
+---
+
+## 🔄 How Dispatch Works
+
+Every task flows through an asynchronous, concurrency-safe pipeline from creation to simulated delivery:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Dispatcher
+    participant API as Django REST API
+    participant Celery as Celery Worker
+    participant DB as PostgreSQL / SQLite
+    participant Redis as Redis (GPS + Channels)
+    participant WS as WebSocket Clients
+
+    Dispatcher->>API: POST /api/tasks/ (origin, destination)
+    API->>DB: Create Task (status = pending)
+    Dispatcher->>API: POST /api/tasks/{id}/dispatch/
+    API-->>Dispatcher: 202 Accepted {celery_task_id, status: "queued"}
+    API->>Celery: Enqueue dispatch_task(task_id)
+
+    Celery->>DB: Load Edges -> build_adjacency()
+    Note over Celery: Run reverse-graph Dijkstra from origin<br/>to score all "available" agents
+    Celery->>DB: Transaction: select_for_update() on Agent & Task
+    DB-->>Celery: Agent = busy, Task = assigned (+ pickup/delivery ETAs)
+    Celery->>Redis: Broadcast "task" & "agent" events
+    Redis-->>WS: Live update pushed to dashboards
+
+    Celery->>Celery: Countdown DELIVERY_START_DELAY_SECONDS (default 3s)
+    Celery->>DB: mark_delivery_started() -> status = in_progress
+    loop Every DELIVERY_TICK_SECONDS (default 1.0s)
+        Celery->>Redis: record_location(agent_id, lat, lng)
+        Redis-->>WS: Broadcast "gps" tick
+    end
+    Celery->>DB: complete_delivery() -> Task completed, Agent available at destination
+    Celery->>Redis: Broadcast final "task" & "agent" events
+```
+
+<details>
+<summary><strong>⚙️ Under the Hood: Concurrency, Reverse Dijkstra & Simulation Tuning</strong></summary>
+
+1. **Why reverse-graph Dijkstra?**
+   Instead of running Dijkstra once per idle agent, `travel_times_to(origin_node_id)` reverses the adjacency list (`reverse_adjacency`) and runs a **single** Dijkstra pass backward from the pickup node. Every reachable `available` agent's travel cost is then an `O(1)` dictionary lookup.
+2. **Race-free assignment with `select_for_update()`**
+   `assign_task_to_agent()` in `backend/apps/tasks/services.py` wraps both the `Agent` and `Task` rows in `transaction.atomic()` with `select_for_update()`. Two simultaneous dispatch requests cannot double-book the same agent or double-assign the same task.
+   *(Note: SQLite silently ignores `select_for_update()`, though RoutePulse configures SQLite with `IMMEDIATE` transactions and a `20s` timeout for local dev. Use PostgreSQL for true row-level locking.)*
+3. **Simulation speed controls (`backend/.env`)**
+   - `DELIVERY_START_DELAY_SECONDS=3` — pause between assignment and departure
+   - `DELIVERY_TICK_SECONDS=1.0` — real-time seconds between GPS ticks
+   - `DELIVERY_MINUTES_PER_STEP=1.0` — simulated travel minutes per interpolated waypoint (default = `60x` speed)
+
+</details>
+
+---
+
+## 🧪 Interactive API Playground
+
+All endpoints except GPS ingestion and WebSocket streaming require `Authorization: Bearer <access_token>`. Expand each section to test the live API with `curl`.
+
+<details>
+<summary><strong>1. Authenticate (Obtain & Refresh JWT)</strong></summary>
 
 ```bash
+# Obtain access (30m) and refresh (1d) tokens
 curl -X POST http://127.0.0.1:8000/api/token/ \
   -H "Content-Type: application/json" \
-  -d '{"username": "admin", "password": "..."}'
-# -> {"access": "...", "refresh": "..."}
-
-curl http://127.0.0.1:8000/api/nodes/ -H "Authorization: Bearer <access>"
+  -d '{"username": "admin", "password": "your-password"}'
+```
+Response:
+```json
+{
+  "access": "<ACCESS_TOKEN>",
+  "refresh": "<REFRESH_TOKEN>"
+}
+```
+```bash
+# Refresh an expired access token
+curl -X POST http://127.0.0.1:8000/api/token/refresh/ \
+  -H "Content-Type: application/json" \
+  -d '{"refresh": "<REFRESH_TOKEN>"}'
 ```
 
-- Access tokens last 30 minutes, refresh tokens last 1 day (`SIMPLE_JWT` in
-  `config/settings/base.py`).
-- The frontend stores both in `localStorage`, attaches the access token to
-  every request via an Axios interceptor, and — if a request comes back
-  `401` — transparently calls `/api/token/refresh/`, retries the original
-  request once, and only drops back to the login screen if the refresh
-  itself fails.
+</details>
 
-## How dispatch works
+<details>
+<summary><strong>2. Inspect Graph & Fleet State (Read-Only)</strong></summary>
 
-1. `POST /api/tasks/` creates a task (`status: pending`).
-2. `POST /api/tasks/{id}/dispatch/` enqueues `apps.routing.tasks.dispatch_task`
-   and returns immediately (`202`) with a Celery task id.
-3. The worker builds an adjacency list from the `Edge` table, runs Dijkstra
-   from the task's origin node, and finds the *available* Agent with the
-   shortest graph distance to it.
-4. The actual assignment goes through `assign_task_to_agent()`
-   (`apps/tasks/services.py`), which locks the Agent *and* Task rows with
-   `select_for_update()` inside a transaction — safe even if two dispatch
-   attempts race for the same agent, and re-dispatching an already-assigned
-   task can't claim a second agent.
-5. A few seconds later the rider sets off (`pending` → `assigned` →
-   `in_progress`). The worker drives them along the route — collect, then
-   deliver — reporting a GPS position every tick, and on arrival marks the
-   task `completed`, frees the rider, and moves them to the destination node
-   so the next dispatch routes from there.
+```bash
+# List graph nodes & edges
+curl http://127.0.0.1:8000/api/nodes/ -H "Authorization: Bearer <ACCESS_TOKEN>"
+curl http://127.0.0.1:8000/api/edges/ -H "Authorization: Bearer <ACCESS_TOKEN>"
 
-Every step above is pushed to connected dashboards over WebSocket, so a
-delivery can be watched start to finish without refreshing.
+# List agents (includes live_location merged from Redis DB 1)
+curl http://127.0.0.1:8000/api/agents/ -H "Authorization: Bearer <ACCESS_TOKEN>"
+```
 
-## Known limitations
+</details>
 
-- **GPS ingestion has no auth and doesn't verify the agent exists** in the
-  DB — both deliberate for now. Closing this properly means per-device
-  credentials (an API key per Agent), which is a separate design decision
-  from user login; see `AgentLocationView`'s docstring.
-- **No registration flow.** Users are created via `createsuperuser` /
-  Django admin, not self-service signup — not in scope for this project.
+<details>
+<summary><strong>3. Create & Dispatch a Task</strong></summary>
 
+```bash
+# Create a task between node 1 and node 5
+curl -X POST http://127.0.0.1:8000/api/tasks/ \
+  -H "Authorization: Bearer <ACCESS_TOKEN>" \
+  -H "Content-Type: application/json" \
+  -d '{"origin_node_fk": 1, "destination_node_fk": 5}'
+
+# Enqueue Dijkstra dispatch on Celery (returns 202 Accepted)
+curl -X POST http://127.0.0.1:8000/api/tasks/1/dispatch/ \
+  -H "Authorization: Bearer <ACCESS_TOKEN>"
+```
+Dispatch response:
+```json
+{
+  "task_id": 1,
+  "celery_task_id": "c9f7b1a0-...",
+  "status": "queued"
+}
+```
+
+</details>
+
+<details>
+<summary><strong>4. Simulate a Device GPS Ping (Open Endpoint, Rate-Limited)</strong></summary>
+
+```bash
+# Send a live GPS coordinate for agent 1 (max 10 pings per 10s, 30s Redis TTL)
+curl -X POST http://127.0.0.1:8000/api/agents/1/location/ \
+  -H "Content-Type: application/json" \
+  -d '{"lat": 37.7749, "lng": -122.4194}'
+```
+
+Exceeding `GPS_RATE_LIMIT_MAX` (default `10`) within `GPS_RATE_LIMIT_WINDOW` (default `10s`) returns `429 Too Many Requests`.
+
+</details>
+
+<details>
+<summary><strong>5. Watch Live WebSocket Events (<code>ws://127.0.0.1:8000/ws/fleet/</code>)</strong></summary>
+
+Every event pushed over the `"fleet_updates"` channel includes a `kind` discriminator:
+- `"gps"` — live latitude/longitude tick from `record_location()`
+- `"agent"` — agent status or current node transitions (`available` ↔ `busy`)
+- `"task"` — task lifecycle updates (`pending` → `assigned` → `in_progress` → `completed`)
+
+</details>
+
+---
+
+## 🗺️ Project Map
+
+<details>
+<summary><strong>📂 Click to browse Backend & Frontend module layout</strong></summary>
+
+```text
+routepulse/
+├── backend/
+│   ├── config/
+│   │   ├── settings/{base,development}.py   # Env config, JWT, Redis, DB fallback
+│   │   ├── asgi.py                         # ProtocolTypeRouter: HTTP + WebSocket
+│   │   ├── celery.py                       # Celery app setup
+│   │   └── urls.py                         # /admin/, /api/*, /api/token/*
+│   ├── apps/
+│   │   ├── graph/      # Node, Edge models + build_adjacency() / reverse_adjacency()
+│   │   ├── agents/     # Agent model + Redis live GPS cache & rate limiting
+│   │   ├── tasks/      # Task model + select_for_update() atomic state transitions
+│   │   └── routing/    # Dijkstra (algorithms.py), dispatch logic, Celery simulation tasks
+│   └── consumers/
+│       ├── location_consumer.py            # AsyncWebsocketConsumer -> "fleet_updates"
+│       └── broadcast.py                    # send_fleet_event(kind, payload)
+└── frontend/
+    └── src/
+        ├── App.jsx                         # Auth gate: Dashboard vs LoginPage
+        ├── Dashboard.jsx                   # Main workspace & data bootstrap
+        ├── lib/
+        │   ├── config.js                   # Typed VITE_* environment variables
+        │   ├── tokenStorage.js             # localStorage JWT persistence + listeners
+        │   ├── apiClient.js                # Shared Axios client w/ auto 401 token refresh
+        │   └── apiError.js                 # DRF error formatter
+        └── features/                       # Feature slices (*.api.js / *.hooks.js / *.jsx)
+            ├── auth/                       # Login flow
+            ├── graph/                      # Reagraph interactive network canvas
+            ├── agents/                     # Live agent roster & GPS status
+            ├── tasks/                      # Task creation, dispatch & ETA tracking
+            └── fleet/                      # WebSocket connection & reconnect hooks
+```
+
+</details>
+
+---
+
+## 🎯 Test Your Understanding
+
+Think you've got the architecture down? Click each question to check your answer:
+
+<details>
+<summary><strong>Q1: Why does RoutePulse reverse the graph edges before finding the nearest agent?</strong></summary>
+
+Because running Dijkstra *from* the task's `origin_node_fk` on the **reversed** graph (`reverse_adjacency`) computes the shortest travel time *to* the pickup point from **every** node in one pass — avoiding a separate Dijkstra run per available agent.
+
+</details>
+
+<details>
+<summary><strong>Q2: What happens if two dispatch requests race for the last available agent?</strong></summary>
+
+`assign_task_to_agent()` locks both the `Agent` and `Task` rows using `select_for_update()` inside `transaction.atomic()`. Only the first transaction sees `agent.status == "available"` and `task.status == "pending"`; the second raises `DispatchError` and exits cleanly without double-booking. *(Requires PostgreSQL for real row locks.)*
+
+</details>
+
+<details>
+<summary><strong>Q3: Why don't GPS pings get written to PostgreSQL?</strong></summary>
+
+High-frequency telemetry changes every second and only matters while fresh. Writing pings to **Redis DB 1** with a `30s` TTL (`GPS_STATE_TTL_SECONDS`) avoids relational write amplification while keeping `GET /api/agents/` and WebSocket broadcasts fast.
+
+</details>
+
+---
+
+## ⚠️ Known Limitations
+
+- **Unauthenticated GPS & WebSocket endpoints:** `POST /api/agents/{id}/location/` and `ws://127.0.0.1:8000/ws/fleet/` are currently `AllowAny` and do not verify that `agent_id` exists in the database — intended for device-level API-key auth in a future iteration.
+- **No self-service registration:** Operator accounts are provisioned via `manage.py createsuperuser` or Django Admin (`/admin/`).
+- **SQLite locking caveat:** SQLite is convenient for local setup when `DB_NAME` is unset, but ignores `select_for_update()`; use PostgreSQL for concurrent dispatch testing.
