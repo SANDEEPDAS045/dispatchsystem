@@ -1,0 +1,91 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# Virtual environments
+venv/
+.venv/
+env/
+.env/
+ENV/
+
+# Environment variables / secrets
+.env
+.env.*
+!.env.example
+*.pem
+
+# Django
+*.log
+local_settings.py
+db.sqlite3
+db.sqlite3-journal
+media/
+staticfiles/
+/static/
+
+# Dev-only management commands (e.g. seed_gps)
+backend/apps/graph/management/
+
+# Tests are written and run locally to verify behavior, but not committed.
+# All tests now live in the single file backend/tests.py; the apps/* patterns
+# stay so a per-app test file added later is ignored too.
+backend/tests.py
+backend/apps/*/tests.py
+backend/apps/*/tests/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Personal study/interview-prep docs and diagrams. Everything personal lives in
+# notes/ so one rule covers it: study guides, working notes, diagrams.
+# Root-anchored (leading slash) so it can never match anything inside
+# frontend/ or backend/.
+/notes/
+
+# Redis RDB persistence snapshots (created wherever redis-server happens to
+# run from) -- never meant to be committed.
+*.rdb
+
+# Migrations — tracked by default; uncomment to ignore if that is your workflow
+# */migrations/*.py
+# !*/migrations/__init__.py
+
+# Testing / coverage
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.tox/
+.cache/
+nosetests.xml
+coverage.xml
+
+# Type checkers / linters
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDEs / editors
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
